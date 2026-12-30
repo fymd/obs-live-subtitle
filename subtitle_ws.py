@@ -1,24 +1,25 @@
 """
-OBS 实时字幕工具 — WebSocket 版
+OBS 实时字幕工具 — WebSocket 版（tinyasr 流式）
 
 通过 obs-websocket 直接更新 OBS 文本源，无需浏览器源。
+识别后端使用 tinyasr 官方 WASM 流式模型（轻量、低延迟）。
 
 前置条件：
 1. OBS 28+，工具 → WebSocket 服务器设置 → 启用，并设置密码
 2. 在当前场景添加一个「文本 (GDI+)」或「文本 (FreeType 2)」源，记住源名称
-3. pip install obsws-python
+3. pip install -r requirements.txt
 
 用法：
   python subtitle_ws.py
 """
 
 import queue
+import os
 import threading
 import time
+import sys
 
-import numpy as np
 import sounddevice as sd
-from faster_whisper import WhisperModel
 
 try:
     import obsws_python as obs
@@ -29,20 +30,25 @@ except ImportError:
     )
 
 # ===== 可以改的设置 =====
-MODEL_SIZE = 'small'
-DEVICE = 'cpu'
-COMPUTE_TYPE = 'int8'
+_BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR = os.path.join(_BASE_DIR, 'models')  # 自动下载 tinyasr.wasm / zh.tzf / silero_vad.onnx
 LANGUAGE = 'zh'
 SAMPLE_RATE = 16000
-STEP = 1.0
-SILENCE_SEC = 0.7
-SILENCE_RMS = 0.01
+BEAM = 1                      # 1=贪心最快；想再提质可设 0（默认 4，约 2 倍耗时）
+LOW_CPU = True                # True 最快；改 False 会增加全上下文重解码（热词/标点更稳）
+NATIVE_THREADS = 4            # 仅使用原生 tinyasr.dll 时生效；WASM 为单线程
+EOU_THRESHOLD = 0.5
 MAX_UTTERANCE = 12
-INPUT_DEVICE = None
+INPUT_DEVICE = None           # None=系统默认；建议用 WASAPI 麦克风或「立体声混音」直采电脑声音
 
 # 识别增强
 ENABLE_T2S = True
-INITIAL_PROMPT = '以下是普通话直播内容。'
+# 热词偏置：填入主播名、游戏名、品牌名、行话，空格或逗号分隔；title 权重最高
+CONTEXT_TITLE = ''
+CONTEXT_CAPTION = ''
+CONTEXT_DESCRIPTION = ''
+CONTEXT_SCORE = 1.5           # 偏置强度（<=0 用默认 1.5）
+TINYASR_DLL = None            # 可选：原生 tinyasr.dll 路径；留空用官方 WASM
 BLOCK_WORDS = [
     '谢谢观看',
     '字幕由',
@@ -51,6 +57,10 @@ BLOCK_WORDS = [
     '点赞',
     '打赏',
 ]
+# 识别后纠错映射（零耗时，命中即替换；适合固定专名/口头禅）
+REPLACEMENTS = {
+    # '原神': '原神',
+}
 
 # 云端翻译（双语）
 ENABLE_TRANSLATE = True
@@ -71,6 +81,8 @@ CLEAR_AFTER_SEC = 3.0             # 定稿后多少秒清空文本（0 = 不自�
 # ========================
 
 from translator import Translator
+from tinyasr_engine import TinyAsrEngine
+from subtitle_stream import SubtitleSession
 
 _cc = None
 if ENABLE_T2S:
@@ -80,7 +92,7 @@ if ENABLE_T2S:
     except ImportError:
         print('[警告] 未安装 opencc-python-reimplemented，跳过繁转简')
 
-translator = Translator(
+_translator = Translator(
     provider=TRANSLATE_PROVIDER,
     api_key=TRANSLATE_API_KEY,
     target_lang=TRANSLATE_TARGET,
@@ -88,26 +100,31 @@ translator = Translator(
     openai_model=OPENAI_MODEL,
 ) if ENABLE_TRANSLATE else None
 
-model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE)
 audio_q = queue.Queue()
+out_q = queue.Queue()
 ws_client = None
 _clear_timer = None
 _timer_lock = threading.Lock()
+_clear_gen = 0
 
 
 def clean(text: str) -> str:
+    """过滤黑名单，可选繁转简与热词纠错。"""
     if not text:
         return ''
     if any(b in text for b in BLOCK_WORDS):
         return ''
     if _cc is not None:
         text = _cc.convert(text)
+    for wrong, right in REPLACEMENTS.items():
+        if wrong in text:
+            text = text.replace(wrong, right)
     return text.strip()
 
 
 def set_obs_text(text: str, translation: str = ''):
     """更新 OBS 文本源内容。"""
-    global ws_client
+    global ws_client, _clear_gen
     if ws_client is None:
         return
     try:
@@ -131,89 +148,66 @@ def set_obs_text(text: str, translation: str = ''):
                 settings={'text': combined},
                 overlay=True,
             )
+        if text:
+            _clear_gen += 1  # 新字幕到达，旧清空线程自动失效
     except Exception as e:
         print(f'[OBS] 更新文本失败: {e}')
 
 
+def publish(kind, text):
+    """交给翻译工作线程处理，避免网络请求阻塞识别线程。"""
+    out_q.put((kind, text))
+
+
+def translation_worker():
+    while True:
+        kind, text = out_q.get()
+        text = clean(text)
+        if not text:
+            continue
+        translation = ''
+        if _translator and _translator.enabled:
+            if kind == 'final' or TRANSLATE_ON_PARTIAL:
+                translation = _translator.translate(text)
+        set_obs_text(text, translation)
+        if kind == 'final':
+            schedule_clear()
+
+
 def schedule_clear():
     """定稿后延迟清空。"""
-    global _clear_timer
+    global _clear_gen
+    if CLEAR_AFTER_SEC <= 0:
+        return
+    _clear_gen += 1
+    gen = _clear_gen
 
     def _clear():
         time.sleep(CLEAR_AFTER_SEC)
-        set_obs_text('', '')
+        if gen == _clear_gen:
+            set_obs_text('', '')
 
-    with _timer_lock:
-        if _clear_timer is not None and _clear_timer.is_alive():
-            pass
-        if CLEAR_AFTER_SEC > 0:
-            _clear_timer = threading.Thread(target=_clear, daemon=True)
-            _clear_timer.start()
-
-
-def cancel_clear():
-    """有新字幕时取消清空意图（用时间戳更稳，这里简化为不取消旧线程）。"""
-    pass
+    threading.Thread(target=_clear, daemon=True).start()
 
 
 def audio_callback(indata, frames, time_info, status):
     audio_q.put(indata[:, 0].copy())
 
 
-def rms(x):
-    return float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0
-
-
-def transcribe(buf):
-    segments, _ = model.transcribe(
-        buf,
-        language=LANGUAGE,
-        vad_filter=True,
-        beam_size=1,
-        condition_on_previous_text=False,
-        initial_prompt=INITIAL_PROMPT or None,
-    )
-    return ''.join(s.text for s in segments).strip()
-
-
-def recognize_loop():
-    buf = np.zeros(0, dtype=np.float32)
-    has_speech = False
-    last_run = 0.0
-    sil_len = int(SAMPLE_RATE * SILENCE_SEC)
+def recognize_loop(stream):
     while True:
-        chunk = audio_q.get()
-        if rms(chunk) > SILENCE_RMS:
-            has_speech = True
-        buf = np.concatenate([buf, chunk])
-
-        if not has_speech:
-            buf = buf[-SAMPLE_RATE:]
+        try:
+            chunk = audio_q.get(timeout=0.2)
+        except queue.Empty:
+            stream.tick()
             continue
-
-        silent = len(buf) > sil_len and rms(buf[-sil_len:]) < SILENCE_RMS
-        too_long = len(buf) > SAMPLE_RATE * MAX_UTTERANCE
-        due = (time.time() - last_run) >= STEP
-
-        if not (silent or too_long or due):
-            continue
-        last_run = time.time()
-
-        text = clean(transcribe(buf))
-        if silent or too_long:
-            if text:
-                translation = ''
-                if translator and translator.enabled:
-                    translation = translator.translate(text)
-                set_obs_text(text, translation)
-                schedule_clear()
-            buf = np.zeros(0, dtype=np.float32)
-            has_speech = False
-        elif text:
-            translation = ''
-            if translator and translator.enabled and TRANSLATE_ON_PARTIAL:
-                translation = translator.translate(text)
-            set_obs_text(text, translation)
+        while audio_q.qsize() > 30:
+            try:
+                audio_q.get_nowait()
+            except queue.Empty:
+                break
+        stream.push(chunk)
+        stream.tick()
 
 
 def connect_obs():
@@ -247,8 +241,30 @@ if __name__ == '__main__':
     if not connect_obs():
         raise SystemExit(1)
 
-    threading.Thread(target=recognize_loop, daemon=True).start()
-    print(f'识别已启动，将更新 OBS 文本源「{TEXT_SOURCE_NAME}」')
+    engine = TinyAsrEngine(
+        model_dir=MODEL_DIR,
+        lang=LANGUAGE,
+        beam=BEAM,
+        low_cpu=LOW_CPU,
+        threads=NATIVE_THREADS,
+        dll_path=TINYASR_DLL,
+        context={
+            'title': CONTEXT_TITLE,
+            'caption': CONTEXT_CAPTION,
+            'description': CONTEXT_DESCRIPTION,
+            'score': CONTEXT_SCORE,
+        },
+    )
+    stream = SubtitleSession(
+        engine,
+        on_partial=lambda t: publish('partial', t),
+        on_final=lambda t: publish('final', t),
+        eou_threshold=EOU_THRESHOLD,
+        max_utterance=MAX_UTTERANCE,
+    )
+    threading.Thread(target=translation_worker, daemon=True).start()
+    threading.Thread(target=recognize_loop, args=(stream,), daemon=True).start()
+    print(f'识别已启动（tinyasr 流式），将更新 OBS 文本源「{TEXT_SOURCE_NAME}」')
     print('按 Ctrl+C 退出')
 
     try:
@@ -264,6 +280,9 @@ if __name__ == '__main__':
                 time.sleep(1)
     except KeyboardInterrupt:
         print('\n已退出')
+    finally:
+        stream.finish()
+        engine.close()
         try:
             set_obs_text('', '')
         except Exception:

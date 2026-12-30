@@ -20,9 +20,10 @@ pip install pyinstaller
 ```bat
 pyinstaller --noconfirm --onedir --console ^
   --name obs-live-subtitle ^
-  --collect-all faster_whisper ^
-  --collect-all ctranslate2 ^
+  --collect-all wasmtime ^
   --collect-all opencc ^
+  --hidden-import tinyasr_engine ^
+  --hidden-import subtitle_stream ^
   --hidden-import translator ^
   subtitle_v2.py
 ```
@@ -32,9 +33,10 @@ pyinstaller --noconfirm --onedir --console ^
 ```bat
 pyinstaller --noconfirm --onedir --console ^
   --name obs-live-subtitle-ws ^
-  --collect-all faster_whisper ^
-  --collect-all ctranslate2 ^
+  --collect-all wasmtime ^
   --collect-all opencc ^
+  --hidden-import tinyasr_engine ^
+  --hidden-import subtitle_stream ^
   --hidden-import translator ^
   --hidden-import obsws_python ^
   subtitle_ws.py
@@ -48,13 +50,9 @@ pyinstaller --noconfirm --onedir --console ^
 
 ### 5. 模型
 
-Whisper 模型首次运行会自动下载到用户目录（如 `%USERPROFILE%\.cache\huggingface`），体积较大，**不要**打进包。
+tinyasr 的模型与 WASM 首次运行会自动下载到运行目录下的 `models\`（`tinyasr.wasm`、`zh.tzf`、`silero_vad.onnx`，共约 38 MiB 下载量），**不要**打进 exe；分发时把 `models\` 放在与 exe 同级，可省去用户首次下载。
 
-可在脚本里改为本地路径：
-
-```python
-model = WhisperModel('/path/to/model', device=DEVICE, compute_type=COMPUTE_TYPE)
-```
+可选原生加速：自行编译 tinyasr 的 `tinyasr.dll` 并放到 `models\tinyasr.dll`（或设 `TINYASR_DLL`），程序会自动改用原生 C API 并启用 `NATIVE_THREADS` 多线程。
 
 ### 6. 分发清单
 
@@ -63,6 +61,7 @@ model = WhisperModel('/path/to/model', device=DEVICE, compute_type=COMPUTE_TYPE)
 - 简短使用说明（如何设 OBS、如何填 API Key）
 - 说明需允许防火墙访问本地端口（浏览器版 5000）
 - CPU 版 / GPU 版可分开打（GPU 需 CUDA 环境）
+- tinyasr 库与模型为 Apache-2.0，附带其 LICENSE/NOTICE
 
 ### 7. 干净机器测试
 

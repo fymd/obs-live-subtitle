@@ -13,12 +13,18 @@ python -m pip install -U pip
 python -m pip install -r requirements.txt pyinstaller
 
 echo.
+echo [0/2] 预下载 tinyasr 模型与 WASM 到 models\ ...
+python -c "from tinyasr_engine import ensure_assets; ensure_assets('models')"
+if errorlevel 1 goto :fail
+
+echo.
 echo [1/2] 打包浏览器源版 subtitle_v2 ...
 pyinstaller --noconfirm --onedir --console ^
   --name obs-live-subtitle ^
-  --collect-all faster_whisper ^
-  --collect-all ctranslate2 ^
+  --collect-all wasmtime ^
   --collect-all opencc ^
+  --hidden-import tinyasr_engine ^
+  --hidden-import subtitle_stream ^
   --hidden-import translator ^
   subtitle_v2.py
 if errorlevel 1 goto :fail
@@ -27,9 +33,10 @@ echo.
 echo [2/2] 打包 WebSocket 版 subtitle_ws ...
 pyinstaller --noconfirm --onedir --console ^
   --name obs-live-subtitle-ws ^
-  --collect-all faster_whisper ^
-  --collect-all ctranslate2 ^
+  --collect-all wasmtime ^
   --collect-all opencc ^
+  --hidden-import tinyasr_engine ^
+  --hidden-import subtitle_stream ^
   --hidden-import translator ^
   --hidden-import obsws_python ^
   subtitle_ws.py
@@ -39,7 +46,7 @@ echo.
 echo 完成。产物目录：
 echo   dist\obs-live-subtitle\
 echo   dist\obs-live-subtitle-ws\
-echo 请将整个文件夹打包分发，勿只拷贝单个 exe。
+echo 请将整个文件夹连同 models\ 一起打包分发，勿只拷贝单个 exe。
 pause
 exit /b 0
 
